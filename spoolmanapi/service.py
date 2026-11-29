@@ -32,6 +32,8 @@ from . import schemas
 from .settings import load_settings
 from .ws import websocket_manager
 
+UNKNOWN_VENDOR_NAME = "Unknown"
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_DENSITY_G_CM3 = 1.24
@@ -525,7 +527,32 @@ class SpoolmanService:
             return None
         return self._filament_to_schema(filament)
 
+    async def _unknown_vendor_id(self) -> tuple[int, Manufacturer | None]:
+        """Placeholder manufacturer for filaments without vendor (manufacturer_id is NOT NULL).
+
+        Returns (id, created) where created is the new, flushed-but-uncommitted row or None.
+        """
+        result = await self.db.execute(
+            select(Manufacturer).where(func.lower(Manufacturer.name) == UNKNOWN_VENDOR_NAME.lower())
+            .order_by(Manufacturer.id).limit(1)
+        )
+        vendor = result.scalar_one_or_none()
+        if vendor:
+            return vendor.id, None
+        vendor = Manufacturer(name=UNKNOWN_VENDOR_NAME)
+        self.db.add(vendor)
+        await self.db.flush()
+        return vendor.id, vendor
+
+    async def _emit_placeholder_vendor_added(self, vendor_id: int) -> None:
+        vendor = await self._get_manufacturer(vendor_id)
+        await self._emit_event("vendor", vendor_id, schemas.EventType.added, self._manufacturer_to_vendor(vendor))
+
     async def create_filament(self, data: schemas.FilamentParameters) -> schemas.Filament:
+        new_vendor = None
+        vendor_id = data.vendor_id
+        if vendor_id is None:
+            vendor_id, new_vendor = await self._unknown_vendor_id()
         extra = _decode_filament_extra(data.extra)
         custom_fields = dict(extra)
         if data.article_number is not None:
@@ -538,7 +565,7 @@ class SpoolmanService:
         color_mode = "multi" if data.multi_color_hexes else "single"
         filament = Filament(
             designation=data.name or "Unnamed",
-            manufacturer_id=data.vendor_id,
+            manufacturer_id=vendor_id,
             material_type=data.material or "PLA",
             density_g_cm3=data.density,
             diameter_mm=data.diameter or DEFAULT_DIAMETER_MM,
@@ -559,6 +586,8 @@ class SpoolmanService:
         await self.db.flush()
         await self._apply_filament_colors(filament, data)
         await self.db.commit()
+        if new_vendor is not None:
+            await self._emit_placeholder_vendor_added(vendor_id)
         filament = await self._get_filament(filament.id)
         result = self._filament_to_schema(filament)
         await self._emit_event("filament", filament.id, schemas.EventType.added, result)
@@ -578,8 +607,12 @@ class SpoolmanService:
             )
         if "name" in payload:
             filament.designation = payload["name"] or "Unnamed"
+        new_vendor = None
         if "vendor_id" in payload:
-            filament.manufacturer_id = payload["vendor_id"]
+            if payload["vendor_id"] is None:
+                filament.manufacturer_id, new_vendor = await self._unknown_vendor_id()
+            else:
+                filament.manufacturer_id = payload["vendor_id"]
         if "material" in payload:
             filament.material_type = payload["material"] or "PLA"
         if "density" in payload:
@@ -622,6 +655,8 @@ class SpoolmanService:
             filament.color_mode = filament.color_mode or "single"
 
         await self.db.commit()
+        if new_vendor is not None:
+            await self._emit_placeholder_vendor_added(filament.manufacturer_id)
         self.db.expire(filament, ["manufacturer"])
         filament = await self._get_filament(filament.id)
         result = self._filament_to_schema(filament)
@@ -1212,9 +1247,16 @@ class SpoolmanService:
         result = await self.db.execute(select(Location.name).order_by(Location.name))
         return [item for item in result.scalars().all() if item]
 
+    async def _find_location(self, name: str) -> Location | None:
+        # Location names are not unique in FilaMan: prefer exact case, then lowest id.
+        result = await self.db.execute(
+            select(Location).where(func.lower(Location.name) == name.lower())
+            .order_by((Location.name == name).desc(), Location.id).limit(1)
+        )
+        return result.scalar_one_or_none()
+
     async def rename_location(self, old_name: str, new_name: str) -> str | None:
-        result = await self.db.execute(select(Location).where(func.lower(Location.name) == old_name.lower()))
-        location = result.scalar_one_or_none()
+        location = await self._find_location(old_name)
         if not location:
             return None
         location.name = new_name
@@ -1568,8 +1610,7 @@ class SpoolmanService:
     async def _resolve_location(self, name: str | None) -> int | None:
         if not name:
             return None
-        result = await self.db.execute(select(Location).where(func.lower(Location.name) == name.lower()))
-        location = result.scalar_one_or_none()
+        location = await self._find_location(name)
         if location:
             return location.id
         location = Location(name=name)
